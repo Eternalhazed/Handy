@@ -125,7 +125,17 @@ An ordinary `cargo build` debug executable uses `devUrl` and needs the Vite serv
 
 ## Keeping updates out of the way of the updater
 
-The bundled updater points at upstream releases. If it installs one, this feature
-disappears. In Debug settings (toggle visibility with `Ctrl+Shift+D` on Windows),
-disable **Check for Updates**. Do not manually install an upstream update from the
-footer. Updates to this fork arrive through the merge/build workflow above.
+The bundled updater points at upstream releases, and installing one deletes this
+feature — it happened once, when a release check installed upstream 0.9.7 over the
+fork build (2026-09-18). The footer affordance is therefore gone:
+
+- The `update-checker` component (footer button, automatic check on launch, the
+  download/install path and the portable-installer dialog) was removed; the footer
+  now shows only the version.
+- The tray's "Check for Updates…" item is still built by upstream's tray code. It
+  is unreachable while `show_tray_icon` is off — leave that off, or remove the
+  item if the tray is ever enabled.
+- The Debug "Check for Updates" toggle still persists `update_checks_enabled`, but
+  nothing consumes it any more.
+
+Updates to this fork arrive through the merge/build workflow above.

@@ -211,7 +211,11 @@ export const OpenRouterTranscriptionCard: React.FC<
     event.stopPropagation();
   };
   return (
-    <div className="space-y-3">
+    // While the model menu is open the whole section rides above later siblings:
+    // the card's hover-scale transform makes it a z-auto stacking context, so the
+    // Select's own z-index cannot lift the menu past the model list's positioned
+    // search bar and language filter on its own.
+    <div className={`space-y-3 ${menuOpen ? "relative z-[60]" : ""}`}>
       {/* Section header follows the local sections: label left, icon action
           right (same button as the models-header rescan control). */}
       <div className="flex items-center justify-between">
