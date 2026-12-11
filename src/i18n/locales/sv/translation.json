@@ -247,7 +247,15 @@
         "privacyNote": "Inspelat ljud skickas till OpenRouter och den leverantör som tillhandahåller den valda modellen. Kräver internetanslutning och API-krediter.",
         "notInCatalog": "Den sparade modellen finns inte i den aktuella katalogen.",
         "section": "Onlinetranskribering",
-        "keyMissing": "Ingen API-nyckel ännu"
+        "keyMissing": "Ingen API-nyckel ännu",
+        "fallback": {
+          "label": "Reservmodell",
+          "placeholder": "Ingen reserv",
+          "afterLabel": "Byt efter",
+          "seconds": "{{count}} s",
+          "hint": "Om den här modellen ger fel eller inte har svarat efter {{count}} s startar reservmodellen också och den första transkriptionen används. Båda förfrågningarna kan debiteras.",
+          "offHint": "Välj en andra modell som tar över när den här misslyckas eller fastnar."
+        }
       }
     },
     "sound": {

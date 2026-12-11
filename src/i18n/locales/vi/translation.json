@@ -196,7 +196,15 @@
         "privacyNote": "Âm thanh đã ghi sẽ được gửi đến OpenRouter và nhà cung cấp phục vụ mô hình đã chọn. Cần có kết nối internet và tín dụng API.",
         "notInCatalog": "Mô hình đã lưu không có trong danh mục hiện tại.",
         "section": "Phiên âm trực tuyến",
-        "keyMissing": "Chưa có khóa API"
+        "keyMissing": "Chưa có khóa API",
+        "fallback": {
+          "label": "Mô hình dự phòng",
+          "placeholder": "Không dự phòng",
+          "afterLabel": "Chuyển sau",
+          "seconds": "{{count}} giây",
+          "hint": "Nếu mô hình này lỗi hoặc chưa trả lời sau {{count}} giây, mô hình dự phòng cũng khởi chạy và bản chép lời đến trước sẽ được dùng. Cả hai yêu cầu đều có thể bị tính phí.",
+          "offHint": "Chọn mô hình thứ hai để thay thế khi mô hình này lỗi hoặc bị treo."
+        }
       }
     },
     "general": {

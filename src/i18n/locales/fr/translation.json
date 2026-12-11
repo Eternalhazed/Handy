@@ -196,7 +196,15 @@
         "privacyNote": "L'audio enregistré est envoyé à OpenRouter et au fournisseur qui exécute le modèle sélectionné. Nécessite une connexion Internet et des crédits API.",
         "notInCatalog": "Le modèle enregistré ne figure pas dans le catalogue actuel.",
         "section": "Transcription en ligne",
-        "keyMissing": "Pas encore de clé API"
+        "keyMissing": "Pas encore de clé API",
+        "fallback": {
+          "label": "Modèle de secours",
+          "placeholder": "Aucun secours",
+          "afterLabel": "Basculer après",
+          "seconds": "{{count}} s",
+          "hint": "Si ce modèle échoue ou n'a pas répondu après {{count}} s, le modèle de secours démarre aussi et la première transcription reçue est utilisée. Les deux requêtes peuvent être facturées.",
+          "offHint": "Choisissez un second modèle qui prend le relais quand celui-ci échoue ou bloque."
+        }
       }
     },
     "general": {

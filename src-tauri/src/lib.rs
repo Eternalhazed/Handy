@@ -813,6 +813,8 @@ pub fn run(cli_args: CliArgs) {
             commands::models::set_active_model,
             commands::models::fetch_openrouter_transcription_models,
             commands::models::select_openrouter_transcription_model,
+            commands::models::change_openrouter_fallback_model_setting,
+            commands::models::change_openrouter_fallback_after_ms_setting,
             commands::models::get_current_model,
             commands::models::get_transcription_model_status,
             commands::models::is_model_loading,

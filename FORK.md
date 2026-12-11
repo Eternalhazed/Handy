@@ -22,10 +22,28 @@ upstream so merges stay boring.
   (`GET /api/v1/models?output_modalities=transcription`, filtered to audio→transcription),
   upload to `POST /api/v1/audio/transcriptions` as JSON + base64 16 kHz mono WAV.
   Fixed URLs and a shared 90-second network deadline, starting after audio encoding.
-  At most three attempts, with 400 ms / 1200 ms backoff, for connection-establishment
-  failures and HTTP 429 only. All 5xx (including 503), ambiguous transport failures,
-  and malformed success responses are final. This is not an exactly-once or
-  no-double-billing guarantee; a manual History retry may resend processed audio.
+  When an attempt returns no transcript — no response, HTTP 429/5xx, or a success body
+  without text — it is silently repeated: three retries at most, waiting the provider's
+  `Retry-After` or a 0.3/0.6/0.9 s floor (whichever is longer), with total waiting capped
+  at 2 s (a longer `Retry-After` ends the retries). Nothing is surfaced unless the
+  retries run out. Other 4xx rejections, deadline timeouts, and an empty transcript
+  (`"text": ""`, i.e. no speech) are final. A retry can resend audio the provider
+  already processed (accepted; a fraction of a cent) — this is not an exactly-once or
+  no-double-billing guarantee, and a manual History retry may do the same.
+- **Fallback model** (`openrouter_transcription_fallback_model`, empty = off, and
+  `openrouter_transcription_fallback_after_ms`, 1–30 s, default 4 s): a second
+  OpenRouter model, picked on the OpenRouter tile. It starts when the selected model
+  has returned no transcript after the delay (counted from the upload, including that
+  model's own retries), or at once when it fails for a model/provider reason (no
+  response, 429/5xx, 403/404/413, a body without text). It never starts for a key or
+  credit rejection (401/402, the fallback shares the key), an empty transcript, or a
+  cancelled dictation. A slow model is not abandoned: both run and the first
+  transcript wins; the other request is dropped (and may still be billed). Both share
+  the 90-second deadline; only when both fail does one error name both. 4 s is about
+  twice the slowest healthy response measured (0.3–2.2 s over 33 dictations, flat in
+  recording length), so a working model almost never triggers it. Picking the fallback
+  as the main model swaps the two; the fallback cannot equal the main model. The
+  policy lives in `openrouter_stt.rs::race_with_fallback`.
 - **Dispatch** (`actions.rs::transcribe_audio`): one async entry point shared by
   dictation, history retry and the headless CLI. The cloud branch never loads the
   local engine; cleanup (custom words, fillers, spoken punctuation, normalization,
@@ -89,7 +107,7 @@ These upstream files carry fork changes, so expect conflicts here first:
 
 | Area | Files |
 | --- | --- |
-| Settings | `src-tauri/src/settings.rs` (enum, 2 fields, defaults, `openrouter_transcription_ready`) |
+| Settings | `src-tauri/src/settings.rs` (enum, 4 fields, defaults, `openrouter_transcription_ready`) |
 | Dispatch | `src-tauri/src/actions.rs` (`transcribe_audio`, start/stop wiring, `process_transcription_output` signature) |
 | Engine/state | `src-tauri/src/managers/transcription.rs` (operation gate, two `pub(crate)` helpers) |
 | Commands | `src-tauri/src/commands/{models,history}.rs` |

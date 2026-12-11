@@ -196,7 +196,15 @@
         "privacyNote": "录制的音频会发送至 OpenRouter 以及提供所选模型的提供商。需要互联网连接和 API 额度。",
         "notInCatalog": "已保存的模型不在当前目录中。",
         "section": "在线转写",
-        "keyMissing": "尚未设置 API 密钥"
+        "keyMissing": "尚未设置 API 密钥",
+        "fallback": {
+          "label": "备用模型",
+          "placeholder": "不使用备用",
+          "afterLabel": "切换等待",
+          "seconds": "{{count}} 秒",
+          "hint": "如果此模型出错或 {{count}} 秒内未返回结果，备用模型也会启动，并采用最先返回的转写结果。两个请求都可能计费。",
+          "offHint": "选择第二个模型，在此模型失败或卡住时接手。"
+        }
       }
     },
     "general": {

@@ -247,7 +247,15 @@
         "privacyNote": "O áudio gravado é enviado ao OpenRouter e ao provedor que executa o modelo selecionado. Requer conexão com a Internet e créditos de API.",
         "notInCatalog": "O modelo salvo não está no catálogo atual.",
         "section": "Transcrição online",
-        "keyMissing": "Ainda sem chave de API"
+        "keyMissing": "Ainda sem chave de API",
+        "fallback": {
+          "label": "Modelo de reserva",
+          "placeholder": "Sem reserva",
+          "afterLabel": "Trocar após",
+          "seconds": "{{count}} s",
+          "hint": "Se este modelo falhar ou não responder em {{count}} s, o modelo de reserva também começa e a primeira transcrição recebida é usada. Ambos os pedidos podem ser cobrados.",
+          "offHint": "Escolha um segundo modelo para assumir quando este falhar ou travar."
+        }
       }
     },
     "sound": {

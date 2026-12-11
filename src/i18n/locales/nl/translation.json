@@ -247,7 +247,15 @@
         "privacyNote": "Opgenomen audio wordt verzonden naar OpenRouter en naar de provider die het geselecteerde model aanbiedt. Vereist een internetverbinding en API-credits.",
         "notInCatalog": "Het opgeslagen model staat niet in de huidige catalogus.",
         "section": "Online transcriptie",
-        "keyMissing": "Nog geen API-sleutel"
+        "keyMissing": "Nog geen API-sleutel",
+        "fallback": {
+          "label": "Reservemodel",
+          "placeholder": "Geen reserve",
+          "afterLabel": "Wisselen na",
+          "seconds": "{{count}} s",
+          "hint": "Als dit model een fout geeft of na {{count}} s niet heeft geantwoord, start het reservemodel ook en wordt de eerste transcriptie gebruikt. Beide verzoeken kunnen in rekening worden gebracht.",
+          "offHint": "Kies een tweede model dat het overneemt wanneer dit model faalt of vastloopt."
+        }
       }
     },
     "sound": {

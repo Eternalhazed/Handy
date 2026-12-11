@@ -421,6 +421,15 @@ pub struct AppSettings {
     /// style provider-prefixed ids). Empty until the user picks one.
     #[serde(default = "default_openrouter_transcription_model")]
     pub openrouter_transcription_model: String,
+    /// Second OpenRouter model that takes over when the primary fails or has
+    /// not answered within `openrouter_transcription_fallback_after_ms`. Empty
+    /// (the default) turns the fallback off; so does naming the primary model.
+    #[serde(default)]
+    pub openrouter_transcription_fallback_model: String,
+    /// How long the primary OpenRouter model may go without a transcript
+    /// before the fallback model starts alongside it.
+    #[serde(default = "default_openrouter_transcription_fallback_after_ms")]
+    pub openrouter_transcription_fallback_after_ms: u64,
     #[serde(default)]
     pub onboarding_completed: bool,
     #[serde(default = "default_always_on_microphone")]
@@ -542,6 +551,13 @@ fn default_model() -> String {
 
 fn default_openrouter_transcription_model() -> String {
     "".to_string()
+}
+
+/// About twice the slowest healthy response seen in practice (0.3–2 s,
+/// including a quick 429 retry), so a working model almost never triggers the
+/// fallback, while a stalled one is replaced before the wait feels broken.
+fn default_openrouter_transcription_fallback_after_ms() -> u64 {
+    4_000
 }
 
 const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 2;
@@ -959,6 +975,9 @@ pub fn get_default_settings() -> AppSettings {
         selected_model: "".to_string(),
         transcription_provider: TranscriptionProvider::default(),
         openrouter_transcription_model: default_openrouter_transcription_model(),
+        openrouter_transcription_fallback_model: String::new(),
+        openrouter_transcription_fallback_after_ms:
+            default_openrouter_transcription_fallback_after_ms(),
         onboarding_completed: false,
         always_on_microphone: false,
         selected_microphone: None,

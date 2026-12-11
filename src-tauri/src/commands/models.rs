@@ -306,6 +306,16 @@ pub fn apply_openrouter_transcription_model(app: &AppHandle, model_id: &str) -> 
         .unload_model()
         .map_err(|e| e.to_string())?;
 
+    // Promoting the fallback model demotes the previous model to fallback, so
+    // the pair survives instead of the fallback silently switching itself off.
+    if settings.openrouter_transcription_fallback_model.trim() == model_id {
+        let previous = settings.openrouter_transcription_model.trim();
+        settings.openrouter_transcription_fallback_model = if previous == model_id {
+            String::new()
+        } else {
+            previous.to_string()
+        };
+    }
     settings.transcription_provider = TranscriptionProvider::OpenRouter;
     settings.openrouter_transcription_model = model_id.to_string();
     settings.onboarding_completed = true;
@@ -332,4 +342,41 @@ pub async fn select_openrouter_transcription_model(
     model_id: String,
 ) -> Result<(), String> {
     apply_openrouter_transcription_model(&app, &model_id)
+}
+
+/// Set (or clear, with an empty id) the OpenRouter model that takes over when
+/// the selected one fails or stalls. A running dictation keeps the snapshot it
+/// started with; the change applies from the next one.
+#[tauri::command]
+#[specta::specta]
+pub fn change_openrouter_fallback_model_setting(
+    app: AppHandle,
+    model_id: String,
+) -> Result<(), String> {
+    // Full-snapshot write from the same tile as the key field: hold the key
+    // lock so a key save cannot be overwritten (see `lock_api_key_settings`).
+    let _settings_guard = crate::settings::lock_api_key_settings();
+    let mut settings = get_settings(&app);
+    let model_id = model_id.trim();
+    if !model_id.is_empty() && model_id == settings.openrouter_transcription_model.trim() {
+        return Err("Pick a different model from the one transcribing now".to_string());
+    }
+    settings.openrouter_transcription_fallback_model = model_id.to_string();
+    write_settings(&app, settings);
+    Ok(())
+}
+
+/// Set how long the selected OpenRouter model may go without answering before
+/// the fallback model starts, clamped to the supported range.
+#[tauri::command]
+#[specta::specta]
+pub fn change_openrouter_fallback_after_ms_setting(app: AppHandle, ms: u64) -> Result<(), String> {
+    let _settings_guard = crate::settings::lock_api_key_settings();
+    let mut settings = get_settings(&app);
+    settings.openrouter_transcription_fallback_after_ms = ms.clamp(
+        crate::openrouter_stt::FALLBACK_AFTER_MS_MIN,
+        crate::openrouter_stt::FALLBACK_AFTER_MS_MAX,
+    );
+    write_settings(&app, settings);
+    Ok(())
 }

@@ -196,7 +196,15 @@
         "privacyNote": "Aufgenommenes Audio wird an OpenRouter und den Anbieter gesendet, der das ausgewählte Modell bereitstellt. Erfordert eine Internetverbindung und API-Guthaben.",
         "notInCatalog": "Das gespeicherte Modell ist nicht im aktuellen Katalog enthalten.",
         "section": "Online-Transkription",
-        "keyMissing": "Noch kein API-Schlüssel"
+        "keyMissing": "Noch kein API-Schlüssel",
+        "fallback": {
+          "label": "Ersatzmodell",
+          "placeholder": "Kein Ersatzmodell",
+          "afterLabel": "Wechseln nach",
+          "seconds": "{{count}} s",
+          "hint": "Wenn dieses Modell einen Fehler meldet oder nach {{count}} s nicht geantwortet hat, startet zusätzlich das Ersatzmodell und die erste Transkription wird verwendet. Beide Anfragen können berechnet werden.",
+          "offHint": "Wähle ein zweites Modell, das übernimmt, wenn dieses ausfällt oder hängt."
+        }
       }
     },
     "general": {

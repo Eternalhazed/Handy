@@ -196,7 +196,15 @@
         "privacyNote": "Nahraný zvuk se odesílá do OpenRouter a poskytovateli, který obsluhuje vybraný model. Vyžaduje připojení k internetu a kredity API.",
         "notInCatalog": "Uložený model není v aktuálním katalogu.",
         "section": "Online přepis",
-        "keyMissing": "Zatím žádný API klíč"
+        "keyMissing": "Zatím žádný API klíč",
+        "fallback": {
+          "label": "Záložní model",
+          "placeholder": "Bez záložního modelu",
+          "afterLabel": "Přepnout po",
+          "seconds": "{{count}} s",
+          "hint": "Pokud tento model selže nebo neodpoví do {{count}} s, spustí se i záložní model a použije se první přepis. Oba požadavky mohou být zpoplatněny.",
+          "offHint": "Vyberte druhý model, který převezme práci, když tento selže nebo se zasekne."
+        }
       }
     },
     "general": {

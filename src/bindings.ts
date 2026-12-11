@@ -702,6 +702,31 @@ async selectOpenrouterTranscriptionModel(modelId: string) : Promise<Result<null,
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Set (or clear, with an empty id) the OpenRouter model that takes over when
+ * the selected one fails or stalls. A running dictation keeps the snapshot it
+ * started with; the change applies from the next one.
+ */
+async changeOpenrouterFallbackModelSetting(modelId: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_openrouter_fallback_model_setting", { modelId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Set how long the selected OpenRouter model may go without answering before
+ * the fallback model starts, clamped to the supported range.
+ */
+async changeOpenrouterFallbackAfterMsSetting(ms: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_openrouter_fallback_after_ms_setting", { ms }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async getCurrentModel() : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_current_model") };
@@ -1008,7 +1033,18 @@ transcription_provider?: TranscriptionProvider;
  * Remembered OpenRouter transcription model id (e.g. `openai/whisper-1`
  * style provider-prefixed ids). Empty until the user picks one.
  */
-openrouter_transcription_model?: string; onboarding_completed?: boolean; always_on_microphone?: boolean; selected_microphone?: string | null; 
+openrouter_transcription_model?: string; 
+/**
+ * Second OpenRouter model that takes over when the primary fails or has
+ * not answered within `openrouter_transcription_fallback_after_ms`. Empty
+ * (the default) turns the fallback off; so does naming the primary model.
+ */
+openrouter_transcription_fallback_model?: string; 
+/**
+ * How long the primary OpenRouter model may go without a transcript
+ * before the fallback model starts alongside it.
+ */
+openrouter_transcription_fallback_after_ms?: number; onboarding_completed?: boolean; always_on_microphone?: boolean; selected_microphone?: string | null; 
 /**
  * Which input channel to use on the selected microphone device.
  * None means "average all channels" (original behavior).

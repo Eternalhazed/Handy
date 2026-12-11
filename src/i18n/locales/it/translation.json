@@ -196,7 +196,15 @@
         "privacyNote": "L'audio registrato viene inviato a OpenRouter e al provider che eroga il modello selezionato. Richiede una connessione Internet e crediti API.",
         "notInCatalog": "Il modello salvato non è presente nel catalogo attuale.",
         "section": "Trascrizione online",
-        "keyMissing": "Nessuna chiave API"
+        "keyMissing": "Nessuna chiave API",
+        "fallback": {
+          "label": "Modello di riserva",
+          "placeholder": "Nessuna riserva",
+          "afterLabel": "Passa dopo",
+          "seconds": "{{count}} s",
+          "hint": "Se questo modello va in errore o non risponde entro {{count}} s, parte anche quello di riserva e si usa la prima trascrizione ricevuta. Entrambe le richieste potrebbero essere addebitate.",
+          "offHint": "Scegli un secondo modello che subentri quando questo fallisce o si blocca."
+        }
       }
     },
     "general": {

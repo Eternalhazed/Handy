@@ -247,7 +247,15 @@
         "privacyNote": "Optaget lyd sendes til OpenRouter og den udbyder, der betjener den valgte model. Kræver en internetforbindelse og API-kreditter.",
         "notInCatalog": "Den gemte model findes ikke i det aktuelle katalog.",
         "section": "Online transskription",
-        "keyMissing": "Ingen API-nøgle endnu"
+        "keyMissing": "Ingen API-nøgle endnu",
+        "fallback": {
+          "label": "Reservemodel",
+          "placeholder": "Ingen reserve",
+          "afterLabel": "Skift efter",
+          "seconds": "{{count}} s",
+          "hint": "Hvis denne model fejler eller ikke har svaret efter {{count}} s, starter reservemodellen også, og den første transskription bruges. Begge forespørgsler kan blive faktureret.",
+          "offHint": "Vælg en anden model, der tager over, når denne fejler eller går i stå."
+        }
       }
     },
     "sound": {

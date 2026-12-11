@@ -196,7 +196,15 @@
         "privacyNote": "Kaydedilen ses OpenRouter'a ve seçili modeli sunan sağlayıcıya gönderilir; bunun için internet bağlantısı ve API kredisi gerekir.",
         "notInCatalog": "Kayıtlı model güncel katalogda bulunmuyor.",
         "section": "Çevrimiçi transkripsiyon",
-        "keyMissing": "Henüz API anahtarı yok"
+        "keyMissing": "Henüz API anahtarı yok",
+        "fallback": {
+          "label": "Yedek model",
+          "placeholder": "Yedek yok",
+          "afterLabel": "Şu süreden sonra geç",
+          "seconds": "{{count}} sn",
+          "hint": "Bu model hata verirse veya {{count}} sn içinde yanıt vermezse yedek model de başlar ve ilk gelen transkript kullanılır. Her iki istek de ücretlendirilebilir.",
+          "offHint": "Bu model başarısız olduğunda veya takıldığında devralacak ikinci bir model seçin."
+        }
       }
     },
     "general": {

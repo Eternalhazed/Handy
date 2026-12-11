@@ -247,7 +247,15 @@
         "changeKey": "Change",
         "privacyNote": "Recorded audio is sent to OpenRouter and the provider serving the selected model. Requires an internet connection and API credits.",
         "notInCatalog": "Saved model is not in the current catalog.",
-        "section": "Online transcription"
+        "section": "Online transcription",
+        "fallback": {
+          "label": "Fallback model",
+          "placeholder": "No fallback",
+          "afterLabel": "Switch after",
+          "seconds": "{{count}} s",
+          "hint": "If this model errors or hasn't answered in {{count}} s, the fallback starts too and the first transcript is used. Both requests may be billed.",
+          "offHint": "Pick a second model to take over when this one fails or stalls."
+        }
       }
     },
     "sound": {

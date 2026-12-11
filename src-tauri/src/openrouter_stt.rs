@@ -13,6 +13,7 @@
 use crate::settings::{AppSettings, PostProcessProvider};
 use log::{debug, info, warn};
 use serde_json::{json, Value};
+use std::future::Future;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -32,17 +33,42 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 /// Total budget for one transcription, covering every retry attempt.
 const TRANSCRIPTION_BUDGET: Duration = Duration::from_secs(90);
-const MAX_TRANSCRIPTION_ATTEMPTS: usize = 3;
-/// Backoff before attempt 2 and attempt 3, clamped to the remaining budget.
-const RETRY_BACKOFF: [Duration; 2] = [Duration::from_millis(400), Duration::from_millis(1200)];
+/// The first upload plus up to three automatic retries.
+const MAX_TRANSCRIPTION_ATTEMPTS: usize = 4;
+/// Minimum wait before each retry. A provider-supplied `Retry-After` raises it
+/// (never lowers it).
+const RETRY_BACKOFF: [Duration; MAX_TRANSCRIPTION_ATTEMPTS - 1] = [
+    Duration::from_millis(300),
+    Duration::from_millis(600),
+    Duration::from_millis(900),
+];
+/// Total time spent waiting between attempts, so a recoverable dictation is
+/// recovered within about two seconds. A `Retry-After` that does not fit in
+/// what is left ends the retries instead of stretching the wait.
+const RETRY_WINDOW: Duration = Duration::from_secs(2);
+
+/// Range accepted for the fallback hand-off delay
+/// ([`AppSettings::openrouter_transcription_fallback_after_ms`]). Below a
+/// second the fallback would run on nearly every dictation (a healthy answer
+/// takes 0.3–2 s); past 30 s the user has long since given up waiting.
+pub(crate) const FALLBACK_AFTER_MS_MIN: u64 = 1_000;
+pub(crate) const FALLBACK_AFTER_MS_MAX: u64 = 30_000;
 
 /// A failed upload, classified by the bounded retry policy.
 struct UploadError {
     message: String,
-    /// Only connection-establishment failures and HTTP 429 are eligible. This
-    /// relies on the provider's rate-limit semantics, not an idempotency or
-    /// billing guarantee. Ambiguous transport failures and every 5xx are final.
+    /// The attempt produced no transcript for a reason a repeat can fix: no
+    /// response, HTTP 429/5xx, or a success body without text. Deterministic
+    /// rejections (4xx), timeouts and local errors are final. A repeat can
+    /// upload audio the provider already processed — accepted: it costs a
+    /// fraction of a cent, and a lost dictation costs far more.
     retryable: bool,
+    /// Delay the provider asked for (`Retry-After`, in seconds), if any.
+    retry_after: Option<Duration>,
+    /// The failure belongs to the shared API key or account (401, 402) or to
+    /// this machine, not to the model: the fallback model would fail the same
+    /// way, so it is not started.
+    affects_every_model: bool,
 }
 
 impl UploadError {
@@ -50,6 +76,8 @@ impl UploadError {
         Self {
             message: message.into(),
             retryable: true,
+            retry_after: None,
+            affects_every_model: false,
         }
     }
 
@@ -57,6 +85,15 @@ impl UploadError {
         Self {
             message: message.into(),
             retryable: false,
+            retry_after: None,
+            affects_every_model: false,
+        }
+    }
+
+    fn shared(message: impl Into<String>) -> Self {
+        Self {
+            affects_every_model: true,
+            ..Self::fatal(message)
         }
     }
 }
@@ -147,21 +184,13 @@ async fn exchange(
 ) -> Result<Vec<u8>, UploadError> {
     let response = match tokio::time::timeout_at(deadline, request.send()).await {
         Ok(Ok(response)) => response,
-        // Only a failure to *establish* the connection proves the provider never
-        // received the request. Any other transport failure — the connection was
-        // lost after the body went out, or response headers never arrived — may
-        // have been processed and billed, so it is reported as final. History
-        // offers a manual retry for exactly that case.
+        // No response arrived, so no transcript did either: retry.
         Ok(Err(error)) => {
-            let message = crate::llm_client::report_reqwest_error(context, &error);
-            return Err(if error.is_connect() {
-                UploadError::retryable(message)
-            } else {
-                UploadError::fatal(message)
-            });
+            return Err(UploadError::retryable(
+                crate::llm_client::report_reqwest_error(context, &error),
+            ));
         }
-        // The deadline elapsed with the request already in flight; the provider
-        // may have transcribed it, so this must not be replayed.
+        // The shared deadline is spent, so there is nothing left to retry with.
         Err(_) => {
             return Err(UploadError::fatal(format!("{} ({})", TIMED_OUT, label)));
         }
@@ -169,18 +198,18 @@ async fn exchange(
 
     let status = response.status();
     if !status.is_success() {
-        return Err(status_error(label, status));
+        return Err(status_error(label, status, response.headers()));
     }
 
-    // Past this point the provider has accepted the upload (it returned a
-    // status), so a failed or truncated body must not be retried: the request
-    // may already have been transcribed and billed.
+    // A body that fails to arrive yields no transcript either: retry.
     match tokio::time::timeout_at(deadline, response.bytes()).await {
         Ok(Ok(bytes)) => Ok(bytes.to_vec()),
-        Ok(Err(error)) => Err(UploadError::fatal(crate::llm_client::report_reqwest_error(
-            "Failed to read the OpenRouter response",
-            &error,
-        ))),
+        Ok(Err(error)) => Err(UploadError::retryable(
+            crate::llm_client::report_reqwest_error(
+                "Failed to read the OpenRouter response",
+                &error,
+            ),
+        )),
         Err(_) => Err(UploadError::fatal(format!(
             "{} ({} response)",
             TIMED_OUT, label
@@ -257,15 +286,32 @@ async fn transcribe_to(
     transcribe_with_budget(endpoint, samples, settings, TRANSCRIPTION_BUDGET).await
 }
 
-/// Upload the recording with bounded retries inside one total network budget.
+/// The configured fallback model, or `None` when it is off: blank, or the same
+/// model as the primary (racing a model against itself only doubles the bill).
+fn fallback_model(settings: &AppSettings) -> Option<String> {
+    let fallback = settings.openrouter_transcription_fallback_model.trim();
+    (!fallback.is_empty() && fallback != settings.openrouter_transcription_model.trim())
+        .then(|| fallback.to_string())
+}
+
+/// How long the primary model may go without a transcript before the fallback
+/// starts alongside it, clamped to the supported range (the store can be
+/// edited by hand).
+fn fallback_after(settings: &AppSettings) -> Duration {
+    Duration::from_millis(
+        settings
+            .openrouter_transcription_fallback_after_ms
+            .clamp(FALLBACK_AFTER_MS_MIN, FALLBACK_AFTER_MS_MAX),
+    )
+}
+
+/// Transcribe through the selected model, handing off to the fallback model
+/// when one is configured and the primary is failing or slow.
 ///
-/// A retry may re-upload audio. Only connection-establishment failures and HTTP
-/// 429 rate-limit rejections are retried; this is not an exactly-once or billing
-/// guarantee. Any ambiguous result (a dropped connection after sending, any 5xx
-/// including 503, or a missing/unusable response) is final because the audio may
-/// already have been processed. HTTP 503 does not establish otherwise for STT.
-/// When the retries are exhausted the error surfaces as usual, the recording is
-/// preserved, and History offers a manual retry.
+/// Both models share one network deadline, and each runs the silent retry
+/// policy of [`upload`] on its own. The hand-off rules live in
+/// [`race_with_fallback`]. Validation, audio encoding and the empty-audio
+/// shortcut happen once, before either model is contacted.
 async fn transcribe_with_budget(
     endpoint: &str,
     samples: Vec<f32>,
@@ -292,14 +338,25 @@ async fn transcribe_with_budget(
 
     let language = language_hint(settings);
     let sample_count = samples.len();
+    let fallback = fallback_model(settings);
 
-    // Encoding, base64 and the JSON body are pure CPU work; keep them off the
-    // async worker so a long recording cannot stall other tasks.
-    let payload =
-        tauri::async_runtime::spawn_blocking(move || build_payload(samples, model, language))
-            .await
-            .map_err(|e| anyhow::anyhow!("Audio encoding task failed: {e}"))?
-            .map_err(anyhow::Error::msg)?;
+    // Encoding, base64 and the JSON bodies are pure CPU work; keep them off the
+    // async worker so a long recording cannot stall other tasks. The audio is
+    // encoded once; the fallback body is built up front so a hand-off does not
+    // wait for it.
+    let primary_model = model.clone();
+    let fallback_for_payload = fallback.clone();
+    let (payload, fallback_payload) = tauri::async_runtime::spawn_blocking(move || {
+        let audio = encode_audio(&samples)?;
+        let primary = build_payload(&audio, &primary_model, language.as_deref())?;
+        let fallback = fallback_for_payload
+            .map(|model| build_payload(&audio, &model, language.as_deref()))
+            .transpose()?;
+        Ok::<_, String>((primary, fallback))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Audio encoding task failed: {e}"))?
+    .map_err(anyhow::Error::msg)?;
 
     debug!(
         "Uploading {} samples ({} bytes encoded) to OpenRouter for transcription",
@@ -308,44 +365,212 @@ async fn transcribe_with_budget(
     );
 
     let deadline = tokio::time::Instant::now() + budget;
+    let primary = upload(endpoint, &api_key, &model, payload, deadline);
+    let (Some(fallback), Some(fallback_payload)) = (fallback, fallback_payload) else {
+        return primary
+            .await
+            .map_err(|error| anyhow::anyhow!(error.message));
+    };
+
+    race_with_fallback(
+        primary,
+        || upload(endpoint, &api_key, &fallback, fallback_payload, deadline),
+        fallback_after(settings),
+        &model,
+        &fallback,
+    )
+    .await
+    .map_err(anyhow::Error::msg)
+}
+
+/// Run the primary upload, starting the fallback when it qualifies, and return
+/// the first transcript.
+///
+/// The fallback starts:
+/// - after `after` without a transcript from the primary — counted from the
+///   start of the upload and including the primary's own retries, so a model
+///   that answers within normal latency (or recovers on a quick retry) never
+///   triggers it; or
+/// - at once, when the primary fails before then for a reason tied to the model
+///   or its provider (no response, 429/5xx, 403/404/413, a body without text).
+///
+/// It never starts for an empty transcript (a valid "no speech" answer), nor
+/// for a key or credit rejection, which the fallback would get as well.
+///
+/// A slow primary is not abandoned: once the fallback starts, both run and the
+/// first transcript wins, so a primary that answers a moment later still
+/// counts. The other upload is dropped, which aborts its request (the provider
+/// may still bill it). Only when both fail does an error surface, naming both.
+async fn race_with_fallback<P, F, Q>(
+    primary: P,
+    start_fallback: F,
+    after: Duration,
+    primary_model: &str,
+    fallback_model: &str,
+) -> Result<String, String>
+where
+    P: Future<Output = Result<String, UploadError>>,
+    F: FnOnce() -> Q,
+    Q: Future<Output = Result<String, UploadError>>,
+{
+    tokio::pin!(primary);
+    let early_failure = tokio::select! {
+        result = &mut primary => match result {
+            Ok(text) => return Ok(text),
+            Err(error) if error.affects_every_model => return Err(error.message),
+            Err(error) => {
+                warn!(
+                    "OpenRouter model '{}' failed ({}); handing off to fallback '{}'",
+                    primary_model, error.message, fallback_model
+                );
+                Some(error)
+            }
+        },
+        () = tokio::time::sleep(after) => {
+            warn!(
+                "OpenRouter model '{}' has not answered after {:?}; starting fallback '{}' alongside it",
+                primary_model, after, fallback_model
+            );
+            None
+        }
+    };
+
+    let fallback = start_fallback();
+    tokio::pin!(fallback);
+    let both_failed = |primary: UploadError, fallback: UploadError| {
+        format!(
+            "{} The fallback model ({}) also failed: {}",
+            sentence(&primary.message),
+            fallback_model,
+            fallback.message
+        )
+    };
+
+    if let Some(primary_error) = early_failure {
+        let text = fallback
+            .await
+            .map_err(|fallback_error| both_failed(primary_error, fallback_error))?;
+        info!("Fallback model '{}' answered", fallback_model);
+        return Ok(text);
+    }
+
+    tokio::select! {
+        result = &mut primary => match result {
+            Ok(text) => {
+                info!("OpenRouter model '{}' answered before the fallback", primary_model);
+                Ok(text)
+            }
+            Err(primary_error) => {
+                let text = fallback
+                    .await
+                    .map_err(|fallback_error| both_failed(primary_error, fallback_error))?;
+                info!("Fallback model '{}' answered", fallback_model);
+                Ok(text)
+            }
+        },
+        result = &mut fallback => match result {
+            Ok(text) => {
+                info!("Fallback model '{}' answered first", fallback_model);
+                Ok(text)
+            }
+            Err(fallback_error) => primary
+                .await
+                .map_err(|primary_error| both_failed(primary_error, fallback_error)),
+        },
+    }
+}
+
+/// `message` ending in a full stop, so a second sentence can follow it.
+fn sentence(message: &str) -> String {
+    let message = message.trim_end();
+    if message.ends_with(['.', '!', '?']) {
+        message.to_string()
+    } else {
+        format!("{message}.")
+    }
+}
+
+/// Upload one model's request, silently retrying up to three times when no
+/// transcript came back.
+///
+/// A failed attempt — no response, HTTP 429 or 5xx, or a success body without
+/// text — is repeated automatically (see [`retry_delay`]); the caller only sees
+/// a slightly longer "transcribing" phase, with no toast and no history entry.
+/// Deterministic rejections (bad key, credits, model, size), timeouts, and an
+/// empty transcript (a 200 with `"text": ""` is a valid "no speech" answer) are
+/// final. A retry can upload audio the provider already processed; this is not
+/// an exactly-once or billing guarantee. Only once the retries (and any
+/// fallback) are used up does the error surface: the recording is preserved
+/// and History offers a manual retry.
+async fn upload(
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    payload: Vec<u8>,
+    deadline: tokio::time::Instant,
+) -> Result<String, UploadError> {
     let mut attempt = 1;
+    let mut waited = Duration::ZERO;
     loop {
-        match transcribe_attempt(endpoint, &api_key, payload.clone(), deadline).await {
+        match transcribe_attempt(endpoint, api_key, payload.clone(), deadline).await {
             Ok(text) => {
                 if attempt > 1 {
-                    info!("OpenRouter transcription succeeded on attempt {}", attempt);
+                    info!(
+                        "OpenRouter transcription with '{}' succeeded on attempt {}",
+                        model, attempt
+                    );
                 }
                 return Ok(text);
             }
-            Err(error)
-                if error.retryable
-                    && attempt < MAX_TRANSCRIPTION_ATTEMPTS
-                    && tokio::time::Instant::now() < deadline =>
-            {
-                let wait = RETRY_BACKOFF[attempt - 1]
-                    .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            Err(error) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let Some(wait) = retry_delay(&error, attempt, waited, remaining) else {
+                    return Err(error);
+                };
                 warn!(
-                    "OpenRouter transcription attempt {} of {} failed ({}); retrying in {:?}",
-                    attempt, MAX_TRANSCRIPTION_ATTEMPTS, error.message, wait
+                    "OpenRouter transcription with '{}', attempt {} of {} failed ({}); retrying in {:?}",
+                    model, attempt, MAX_TRANSCRIPTION_ATTEMPTS, error.message, wait
                 );
                 tokio::time::sleep(wait).await;
+                waited += wait;
                 attempt += 1;
             }
-            Err(error) => return Err(anyhow::anyhow!(error.message)),
         }
     }
 }
 
-/// One upload attempt; the retry policy lives in [`transcribe_with_budget`].
+/// How long to wait before the next attempt, or `None` when the error must
+/// surface instead: not retryable, retries used up, the wait (the larger of the
+/// backoff and the provider's `Retry-After`) would push the total past
+/// [`RETRY_WINDOW`], or it would consume the rest of the network budget and
+/// leave no time for the request itself.
+fn retry_delay(
+    error: &UploadError,
+    attempt: usize,
+    waited: Duration,
+    remaining: Duration,
+) -> Option<Duration> {
+    if !error.retryable || attempt >= MAX_TRANSCRIPTION_ATTEMPTS {
+        return None;
+    }
+    let wait = error
+        .retry_after
+        .unwrap_or_default()
+        .max(RETRY_BACKOFF[attempt - 1]);
+    (waited + wait <= RETRY_WINDOW && wait < remaining).then_some(wait)
+}
+
+/// One upload attempt; the retry policy lives in [`upload`].
 async fn transcribe_attempt(
     url: &str,
     api_key: &str,
     payload: Vec<u8>,
     deadline: tokio::time::Instant,
 ) -> Result<String, UploadError> {
-    let client = client().map_err(UploadError::fatal)?;
+    // Local failures: a fallback request would hit them too.
+    let client = client().map_err(UploadError::shared)?;
     let headers =
-        crate::llm_client::build_headers(&provider(), api_key).map_err(UploadError::fatal)?;
+        crate::llm_client::build_headers(&provider(), api_key).map_err(UploadError::shared)?;
 
     let body = exchange(
         "OpenRouter transcription request failed",
@@ -355,45 +580,48 @@ async fn transcribe_attempt(
     )
     .await?;
 
+    // Without a usable body there is no transcript: retry.
     let parsed: Value = serde_json::from_slice(&body).map_err(|_| {
-        // Processing may have completed, so this unusable response is final.
-        UploadError::fatal("OpenRouter returned a malformed transcription response")
+        UploadError::retryable("OpenRouter returned a malformed transcription response")
     })?;
 
     parsed
         .get("text")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .ok_or_else(|| UploadError::fatal("OpenRouter transcription response contained no text"))
+        .ok_or_else(|| {
+            UploadError::retryable("OpenRouter transcription response contained no text")
+        })
 }
 
-fn build_payload(
-    samples: Vec<f32>,
-    model: String,
-    language: Option<String>,
-) -> Result<Vec<u8>, String> {
+/// The recording as base64 16 kHz mono WAV, encoded once per transcription and
+/// shared by the primary and fallback request bodies.
+fn encode_audio(samples: &[f32]) -> Result<String, String> {
     use base64::Engine as _;
 
-    let wav = crate::audio_toolkit::encode_wav(&samples)
+    let wav = crate::audio_toolkit::encode_wav(samples)
         .map_err(|e| format!("Failed to encode the recording as WAV: {e}"))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(&wav))
+}
 
+fn build_payload(audio: &str, model: &str, language: Option<&str>) -> Result<Vec<u8>, String> {
     let mut body = json!({
         "model": model,
         "input_audio": {
-            "data": base64::engine::general_purpose::STANDARD.encode(&wav),
+            "data": audio,
             "format": "wav",
         },
         "response_format": "json",
     });
     if let Some(language) = language {
-        body["language"] = Value::String(language);
+        body["language"] = Value::String(language.to_string());
     }
 
     serde_json::to_vec(&body).map_err(|e| format!("Failed to serialize the request: {e}"))
 }
 
 /// Single-attempt transport, used by tests to observe one exchange at a time.
-/// Production goes through [`transcribe_attempt`] via the retry loop.
+/// Production goes through [`transcribe_attempt`] via [`upload`]'s retry loop.
 #[cfg(test)]
 async fn transcribe_request(
     url: &str,
@@ -411,10 +639,16 @@ const TIMED_OUT: &str = "OpenRouter request timed out";
 /// Map a non-2xx status to an actionable message. The response body is never
 /// included: it can echo request data and would leak into logs and toasts.
 ///
-/// HTTP 429 is eligible under the rate-limit retry policy. No 5xx, including
-/// 503, establishes that an STT upload was not processed; replaying it could
-/// upload and bill the same audio twice.
-fn status_error(context: &str, status: reqwest::StatusCode) -> UploadError {
+/// HTTP 429 and 5xx returned no transcript for reasons outside the request, so
+/// they are retried, and carry the provider's `Retry-After` when it sent one.
+/// Every other 4xx rejects the request itself and would fail the same way
+/// again. 401 and 402 reject the shared key or account, so they also rule out
+/// the fallback model; other 4xx are specific to the model and do not.
+fn status_error(
+    context: &str,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> UploadError {
     let message = match status.as_u16() {
         401 => {
             "OpenRouter rejected the API key (401). Re-enter it in Settings → Models.".to_string()
@@ -428,11 +662,28 @@ fn status_error(context: &str, status: reqwest::StatusCode) -> UploadError {
         _ => format!("{context} failed with status {status}"),
     };
 
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        UploadError::retryable(message)
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        let mut error = UploadError::retryable(message);
+        error.retry_after = parse_retry_after(headers);
+        error
+    } else if matches!(status.as_u16(), 401 | 402) {
+        UploadError::shared(message)
     } else {
         UploadError::fatal(message)
     }
+}
+
+/// `Retry-After` as delta-seconds, the form OpenRouter sends. The HTTP-date
+/// form and anything unparsable are ignored, which leaves the backoff floor.
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
 }
 
 #[cfg(test)]
@@ -584,9 +835,9 @@ mod tests {
             .collect();
 
         let payload = build_payload(
-            samples.clone(),
-            "openai/whisper-large-v3".to_string(),
-            Some("en".to_string()),
+            &encode_audio(&samples).unwrap(),
+            "openai/whisper-large-v3",
+            Some("en"),
         )
         .unwrap();
         let text = transcribe_request(&endpoint, "test-key", payload, Duration::from_secs(5))
@@ -729,9 +980,9 @@ mod tests {
         settings.selected_language = "en".to_string();
 
         let payload = build_payload(
-            vec![0.25_f32; 800],
-            settings.openrouter_transcription_model.clone(),
-            language_hint(&settings),
+            &encode_audio(&[0.25_f32; 800]).unwrap(),
+            &settings.openrouter_transcription_model,
+            language_hint(&settings).as_deref(),
         )
         .unwrap();
         let raw = transcribe_request(
@@ -773,7 +1024,7 @@ mod tests {
             transcribe_request(
                 &format!("http://{stalled_address}/audio/transcriptions"),
                 "test-key",
-                build_payload(vec![0.1_f32; 160], "m".to_string(), None).unwrap(),
+                build_payload(&encode_audio(&[0.1_f32; 160]).unwrap(), "m", None).unwrap(),
                 Duration::from_secs(30),
             ),
         )
@@ -785,7 +1036,7 @@ mod tests {
         let text = transcribe_request(
             &format!("{base_url}/audio/transcriptions"),
             "test-key",
-            build_payload(vec![0.1_f32; 160], "m".to_string(), None).unwrap(),
+            build_payload(&encode_audio(&[0.1_f32; 160]).unwrap(), "m", None).unwrap(),
             Duration::from_secs(5),
         )
         .await
@@ -818,33 +1069,170 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openrouter_stt_service_unavailable_is_not_replayed() {
-        // Even with a successful next response available, a 503 cannot tell us
-        // whether the first upload was processed and must be reported as final.
+    async fn openrouter_stt_rate_limit_waits_for_retry_after() {
+        // The provider said when it will accept the upload again. Retrying
+        // sooner only burns an attempt on a request it has already said it
+        // will refuse.
+        let (endpoint, hits) = serve_sequence(vec![
+            (
+                "429 Too Many Requests\r\nRetry-After: 1",
+                r#"{"error":"rate limited"}"#,
+            ),
+            ("200 OK", r#"{"text":"recovered"}"#),
+        ])
+        .await;
+
+        let started = tokio::time::Instant::now();
+        let text = transcribe_with_budget(
+            &endpoint,
+            vec![0.1_f32; 800],
+            &settings_with_key("test-key"),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(text, "recovered");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "retried before Retry-After elapsed: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn openrouter_stt_retry_delay_policy() {
+        let failure = |asked: Option<u64>| UploadError {
+            retry_after: asked.map(Duration::from_secs),
+            ..UploadError::retryable("")
+        };
+        let ms = Duration::from_millis;
+        let secs = Duration::from_secs;
+        let plenty = secs(60);
+        let none = Duration::ZERO;
+
+        // Without a hint the backoff schedule applies, one step per retry.
+        assert_eq!(retry_delay(&failure(None), 1, none, plenty), Some(ms(300)));
+        assert_eq!(
+            retry_delay(&failure(None), 2, ms(300), plenty),
+            Some(ms(600))
+        );
+        assert_eq!(
+            retry_delay(&failure(None), 3, ms(900), plenty),
+            Some(ms(900))
+        );
+
+        // Retry-After raises the wait but never lowers it.
+        assert_eq!(
+            retry_delay(&failure(Some(1)), 1, none, plenty),
+            Some(secs(1))
+        );
+
+        // Waits never total more than the two-second window: a second 1 s hint
+        // still fits (1 + 1), a third does not, and a hint longer than the
+        // window ends the retries at once.
+        assert_eq!(
+            retry_delay(&failure(Some(1)), 2, secs(1), plenty),
+            Some(secs(1))
+        );
+        assert_eq!(retry_delay(&failure(Some(1)), 3, secs(2), plenty), None);
+        assert_eq!(
+            retry_delay(&failure(Some(2)), 1, none, plenty),
+            Some(secs(2))
+        );
+        assert_eq!(retry_delay(&failure(Some(3)), 1, none, plenty), None);
+
+        // Three retries, so the fourth failure surfaces.
+        assert!(retry_delay(
+            &failure(None),
+            MAX_TRANSCRIPTION_ATTEMPTS - 1,
+            ms(900),
+            plenty
+        )
+        .is_some());
+        assert!(
+            retry_delay(&failure(None), MAX_TRANSCRIPTION_ATTEMPTS, ms(1800), plenty).is_none()
+        );
+
+        // A wait that would eat the rest of the network budget leaves no time
+        // to send.
+        assert_eq!(retry_delay(&failure(None), 1, none, ms(300)), None);
+
+        assert_eq!(
+            retry_delay(&UploadError::fatal("rejected"), 1, none, plenty),
+            None
+        );
+    }
+
+    #[test]
+    fn openrouter_stt_retry_after_accepts_only_delta_seconds() {
+        let parse = |value: &str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(
+                reqwest::header::RETRY_AFTER,
+                value.parse::<reqwest::header::HeaderValue>().unwrap(),
+            );
+            parse_retry_after(&headers)
+        };
+
+        assert_eq!(parse(" 2 "), Some(Duration::from_secs(2)));
+        assert_eq!(parse("Wed, 21 Oct 2026 07:28:00 GMT"), None);
+        assert_eq!(parse("-1"), None);
+        assert_eq!(parse_retry_after(&reqwest::header::HeaderMap::new()), None);
+    }
+
+    #[tokio::test]
+    async fn openrouter_stt_server_error_is_retried_until_text_arrives() {
         let (endpoint, hits) = serve_sequence(vec![
             (
                 "503 Service Unavailable",
                 r#"{"error":"PRIVATE PROVIDER DETAIL"}"#,
             ),
-            ("200 OK", r#"{"text":"duplicate"}"#),
+            ("200 OK", r#"{"text":"recovered"}"#),
         ])
         .await;
 
+        let text = transcribe_with_budget(
+            &endpoint,
+            vec![0.1_f32; 800],
+            &settings_with_key("test-key"),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(text, "recovered");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn openrouter_stt_retries_are_capped_and_stay_within_the_window() {
+        // Never answers with text: exactly the first upload plus three retries,
+        // then the last error surfaces, all inside the two-second window.
+        let (endpoint, hits) =
+            serve_sequence(vec![
+                ("429 Too Many Requests", r#"{"error":"rate limited"}"#);
+                MAX_TRANSCRIPTION_ATTEMPTS + 1
+            ])
+            .await;
+
+        let started = tokio::time::Instant::now();
         let error = transcribe_with_budget(
             &endpoint,
             vec![0.1_f32; 800],
             &settings_with_key("test-key"),
-            Duration::from_secs(3),
+            Duration::from_secs(30),
         )
         .await
         .unwrap_err();
 
-        assert!(error.to_string().contains("503"), "got: {error}");
-        assert!(!error.to_string().contains("PRIVATE PROVIDER DETAIL"));
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "ambiguous upload was replayed"
+        assert!(error.to_string().contains("429"), "got: {error}");
+        assert_eq!(hits.load(Ordering::SeqCst), MAX_TRANSCRIPTION_ATTEMPTS);
+        assert!(
+            started.elapsed() < RETRY_WINDOW + Duration::from_secs(1),
+            "retries ran past the window: {:?}",
+            started.elapsed()
         );
     }
 
@@ -870,67 +1258,354 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openrouter_stt_dropped_response_is_not_replayed() {
-        // The provider received the upload but the response never arrived (the
-        // connection was closed afterwards). The audio may already have been
-        // transcribed and billed, so the request must not be sent again.
+    async fn openrouter_stt_dropped_response_is_retried() {
+        // The connection closes after the upload went out and no answer comes
+        // back: no transcript arrived, so the upload is repeated.
         let hits = Arc::new(AtomicUsize::new(0));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let hits_for_server = Arc::clone(&hits);
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                hits_for_server.fetch_add(1, Ordering::SeqCst);
-                // Drain the whole request (headers + body) before closing without
-                // answering, so the client's failure is "no response" rather than
-                // "the request could not be sent".
-                let mut buffer = [0_u8; 4096];
-                while let Ok(Ok(read)) =
-                    tokio::time::timeout(Duration::from_millis(50), stream.read(&mut buffer)).await
-                {
-                    if read == 0 {
-                        break;
+                let nth = hits_for_server.fetch_add(1, Ordering::SeqCst) + 1;
+                if nth == 1 {
+                    // Drain the whole request (headers + body) before closing
+                    // without answering, so the client's failure is "no
+                    // response" rather than "the request could not be sent".
+                    let mut buffer = [0_u8; 4096];
+                    while let Ok(Ok(read)) =
+                        tokio::time::timeout(Duration::from_millis(50), stream.read(&mut buffer))
+                            .await
+                    {
+                        if read == 0 {
+                            break;
+                        }
                     }
+                    let _ = stream.shutdown().await;
+                } else {
+                    let _ = read_request(&mut stream).await;
+                    let body = r#"{"text":"recovered"}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
                 }
-                let _ = stream.shutdown().await;
             }
         });
 
-        let settings = settings_with_key("test-key");
-        let error = transcribe_with_budget(
+        let text = transcribe_with_budget(
             &format!("http://{address}/audio/transcriptions"),
             vec![0.1_f32; 800],
-            &settings,
+            &settings_with_key("test-key"),
             Duration::from_secs(5),
         )
         .await
-        .unwrap_err();
+        .unwrap();
 
+        assert_eq!(text, "recovered");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn openrouter_stt_response_without_text_is_retried() {
+        let (endpoint, hits) = serve_sequence(vec![
+            ("200 OK", r#"{"choices":[]}"#),
+            ("200 OK", r#"{"text":"recovered"}"#),
+        ])
+        .await;
+
+        let text = transcribe_with_budget(
+            &endpoint,
+            vec![0.1_f32; 800],
+            &settings_with_key("test-key"),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(text, "recovered");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn openrouter_stt_empty_transcript_is_a_final_answer() {
+        // `"text": ""` is the provider saying "no speech"; repeating the upload
+        // cannot change that, so it is returned as-is.
+        let (endpoint, hits) = serve_sequence(vec![
+            ("200 OK", r#"{"text":""}"#),
+            ("200 OK", r#"{"text":"unexpected"}"#),
+        ])
+        .await;
+
+        let text = transcribe_with_budget(
+            &endpoint,
+            vec![0.1_f32; 800],
+            &settings_with_key("test-key"),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(text, "");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "upload was repeated");
+    }
+
+    const PRIMARY: &str = "primary/model";
+    const FALLBACK: &str = "fallback/model";
+
+    fn settings_with_fallback(after_ms: u64) -> AppSettings {
+        let mut settings = settings_with_key("test-key");
+        settings.openrouter_transcription_model = PRIMARY.to_string();
+        settings.openrouter_transcription_fallback_model = FALLBACK.to_string();
+        settings.openrouter_transcription_fallback_after_ms = after_ms;
+        settings
+    }
+
+    /// How one model's requests are answered by [`serve_models`]: after
+    /// `delay` (`None` = never), with this status and body.
+    #[derive(Clone, Copy)]
+    struct Reply {
+        delay: Option<Duration>,
+        status: &'static str,
+        body: &'static str,
+    }
+
+    fn reply(delay_ms: u64, status: &'static str, body: &'static str) -> Reply {
+        Reply {
+            delay: Some(Duration::from_millis(delay_ms)),
+            status,
+            body,
+        }
+    }
+
+    fn stall() -> Reply {
+        Reply {
+            delay: None,
+            status: "",
+            body: "",
+        }
+    }
+
+    /// Answer every request by the `model` in its JSON body, concurrently, so a
+    /// primary and a fallback upload can be in flight at once. Returns the
+    /// endpoint and per-model request counters.
+    async fn serve_models(
+        primary: Reply,
+        fallback: Reply,
+    ) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+        let (primary_count, fallback_count) =
+            (Arc::clone(&primary_hits), Arc::clone(&fallback_hits));
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (primary_count, fallback_count) =
+                    (Arc::clone(&primary_count), Arc::clone(&fallback_count));
+                tokio::spawn(async move {
+                    let request = read_request(&mut stream).await;
+                    let body: Value =
+                        serde_json::from_slice(split_request(&request).1).unwrap_or(Value::Null);
+                    let reply = if body["model"] == FALLBACK {
+                        fallback_count.fetch_add(1, Ordering::SeqCst);
+                        fallback
+                    } else {
+                        primary_count.fetch_add(1, Ordering::SeqCst);
+                        primary
+                    };
+                    let Some(delay) = reply.delay else {
+                        std::future::pending::<()>().await;
+                        return;
+                    };
+                    tokio::time::sleep(delay).await;
+                    let response = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply.status,
+                        reply.body.len(),
+                        reply.body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        (
+            format!("http://{address}/audio/transcriptions"),
+            primary_hits,
+            fallback_hits,
+        )
+    }
+
+    async fn transcribe_with_fallback(endpoint: &str, after_ms: u64) -> anyhow::Result<String> {
+        transcribe_with_budget(
+            endpoint,
+            vec![0.1_f32; 800],
+            &settings_with_fallback(after_ms),
+            Duration::from_secs(10),
+        )
+        .await
+    }
+
+    #[test]
+    fn openrouter_stt_fallback_is_off_when_blank_or_same_as_primary() {
+        let mut settings = settings_with_fallback(4_000);
+        assert_eq!(fallback_model(&settings), Some(FALLBACK.to_string()));
+
+        settings.openrouter_transcription_fallback_model = "  ".to_string();
+        assert_eq!(fallback_model(&settings), None);
+
+        settings.openrouter_transcription_fallback_model = format!(" {PRIMARY} ");
+        assert_eq!(fallback_model(&settings), None);
+
+        // A hand-edited store cannot push the hand-off outside the range.
+        settings.openrouter_transcription_fallback_after_ms = 0;
         assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "a possibly-billed upload was replayed: {error}"
+            fallback_after(&settings),
+            Duration::from_millis(FALLBACK_AFTER_MS_MIN)
+        );
+        settings.openrouter_transcription_fallback_after_ms = u64::MAX;
+        assert_eq!(
+            fallback_after(&settings),
+            Duration::from_millis(FALLBACK_AFTER_MS_MAX)
         );
     }
 
     #[tokio::test]
-    async fn openrouter_stt_malformed_success_is_not_retried() {
-        // The provider may already have transcribed and billed this upload, so
-        // an unusable response is surfaced instead of being sent again.
-        let (endpoint, hits) = serve_sequence(vec![("200 OK", r#"{"choices":[]}"#)]).await;
+    async fn openrouter_stt_stalled_primary_hands_off_after_the_delay() {
+        let (endpoint, primary_hits, fallback_hits) =
+            serve_models(stall(), reply(0, "200 OK", r#"{"text":"from fallback"}"#)).await;
 
-        let settings = settings_with_key("test-key");
-        let error = transcribe_with_budget(
-            &endpoint,
-            vec![0.1_f32; 800],
-            &settings,
-            Duration::from_secs(3),
+        let started = tokio::time::Instant::now();
+        let text = transcribe_with_fallback(&endpoint, 1_000).await.unwrap();
+
+        assert_eq!(text, "from fallback");
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(3),
+            "hand-off did not happen at the configured delay: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_stt_prompt_primary_never_starts_the_fallback() {
+        let (endpoint, _primary_hits, fallback_hits) = serve_models(
+            reply(100, "200 OK", r#"{"text":"from primary"}"#),
+            reply(0, "200 OK", r#"{"text":"from fallback"}"#),
         )
-        .await
-        .unwrap_err();
+        .await;
 
-        assert!(error.to_string().contains("no text"), "got: {error}");
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "upload was repeated");
+        let text = transcribe_with_fallback(&endpoint, 1_000).await.unwrap();
+
+        assert_eq!(text, "from primary");
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn openrouter_stt_slow_primary_still_wins_when_it_answers_first() {
+        // The hand-off starts the fallback alongside the primary instead of
+        // abandoning it: a primary that answers just after the delay is used.
+        let (endpoint, _primary_hits, fallback_hits) = serve_models(
+            reply(1_400, "200 OK", r#"{"text":"from primary"}"#),
+            reply(3_000, "200 OK", r#"{"text":"from fallback"}"#),
+        )
+        .await;
+
+        let text = transcribe_with_fallback(&endpoint, 1_000).await.unwrap();
+
+        assert_eq!(text, "from primary");
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn openrouter_stt_model_failure_hands_off_without_waiting() {
+        let (endpoint, _primary_hits, fallback_hits) = serve_models(
+            reply(0, "404 Not Found", r#"{"error":"no such model"}"#),
+            reply(0, "200 OK", r#"{"text":"from fallback"}"#),
+        )
+        .await;
+
+        let started = tokio::time::Instant::now();
+        let text = transcribe_with_fallback(&endpoint, 20_000).await.unwrap();
+
+        assert_eq!(text, "from fallback");
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "waited for the hand-off delay after a model failure: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_stt_key_rejection_does_not_start_the_fallback() {
+        // The fallback shares the key and the account; it would be rejected too.
+        let (endpoint, _primary_hits, fallback_hits) = serve_models(
+            reply(0, "401 Unauthorized", r#"{"error":"bad key"}"#),
+            reply(0, "200 OK", r#"{"text":"from fallback"}"#),
+        )
+        .await;
+
+        let error = transcribe_with_fallback(&endpoint, 20_000)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("401"), "got: {error}");
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn openrouter_stt_empty_transcript_does_not_start_the_fallback() {
+        let (endpoint, _primary_hits, fallback_hits) = serve_models(
+            reply(0, "200 OK", r#"{"text":""}"#),
+            reply(0, "200 OK", r#"{"text":"invented"}"#),
+        )
+        .await;
+
+        let text = transcribe_with_fallback(&endpoint, 20_000).await.unwrap();
+
+        assert_eq!(text, "");
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn openrouter_stt_failed_fallback_waits_for_the_primary() {
+        // The fallback failing first must not end the dictation while the
+        // primary can still answer.
+        let (endpoint, _primary_hits, _fallback_hits) = serve_models(
+            reply(1_800, "200 OK", r#"{"text":"from primary"}"#),
+            reply(0, "403 Forbidden", r#"{"error":"denied"}"#),
+        )
+        .await;
+
+        let text = transcribe_with_fallback(&endpoint, 1_000).await.unwrap();
+
+        assert_eq!(text, "from primary");
+    }
+
+    #[tokio::test]
+    async fn openrouter_stt_both_failures_are_reported_together() {
+        let (endpoint, _primary_hits, fallback_hits) = serve_models(
+            reply(0, "404 Not Found", r#"{"error":"gone"}"#),
+            reply(0, "403 Forbidden", r#"{"error":"denied"}"#),
+        )
+        .await;
+
+        let error = transcribe_with_fallback(&endpoint, 20_000)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+        assert!(error.contains("404"), "primary error missing: {error}");
+        assert!(error.contains("403"), "fallback error missing: {error}");
+        assert!(error.contains(FALLBACK), "fallback model missing: {error}");
     }
 
     /// Serve `responses` in order (one request each), counting the requests that

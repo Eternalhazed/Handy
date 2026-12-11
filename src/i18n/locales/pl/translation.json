@@ -196,7 +196,15 @@
         "privacyNote": "Nagrane audio jest wysyłane do OpenRouter i dostawcy obsługującego wybrany model. Wymaga połączenia z internetem i kredytów API.",
         "notInCatalog": "Zapisany model nie znajduje się w bieżącym katalogu.",
         "section": "Transkrypcja online",
-        "keyMissing": "Brak klucza API"
+        "keyMissing": "Brak klucza API",
+        "fallback": {
+          "label": "Model zapasowy",
+          "placeholder": "Bez zapasowego",
+          "afterLabel": "Przełącz po",
+          "seconds": "{{count}} s",
+          "hint": "Jeśli ten model zwróci błąd lub nie odpowie w ciągu {{count}} s, uruchomi się też model zapasowy i zostanie użyta pierwsza transkrypcja. Oba żądania mogą zostać obciążone.",
+          "offHint": "Wybierz drugi model, który przejmie pracę, gdy ten zawiedzie lub się zatnie."
+        }
       }
     },
     "general": {

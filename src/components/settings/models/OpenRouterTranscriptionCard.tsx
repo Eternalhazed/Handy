@@ -18,6 +18,14 @@ import { ApiKeyField } from "../PostProcessingSettingsApi/ApiKeyField";
 /** Provider id owning the shared OpenRouter API key (see settings.rs). */
 const OPENROUTER_PROVIDER_ID = "openrouter";
 
+/**
+ * Hand-off delays offered for the fallback model, in seconds. A healthy answer
+ * takes 0.3–2 s, so 1–2 s will often run both models (and bill both); the
+ * backend accepts 1–30 s and defaults to 4 s.
+ */
+const FALLBACK_DELAY_SECONDS = [1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30];
+const DEFAULT_FALLBACK_AFTER_MS = 4000;
+
 interface OpenRouterTranscriptionCardProps {
   /**
    * Called after the cloud selection becomes active. Onboarding uses it to
@@ -64,8 +72,13 @@ export const OpenRouterTranscriptionCard: React.FC<
   OpenRouterTranscriptionCardProps
 > = ({ onActivated }) => {
   const { t } = useTranslation();
-  const { settings, refreshSettings, updatePostProcessApiKey, isUpdating } =
-    useSettings();
+  const {
+    settings,
+    refreshSettings,
+    updatePostProcessApiKey,
+    updateSetting,
+    isUpdating,
+  } = useSettings();
 
   const [catalog, setCatalog] = useState<string[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
@@ -74,6 +87,8 @@ export const OpenRouterTranscriptionCard: React.FC<
   const [catalogLoaded, setCatalogLoaded] = useState(false);
   const [draftModel, setDraftModel] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [fallbackMenuOpen, setFallbackMenuOpen] = useState(false);
+  const [delayMenuOpen, setDelayMenuOpen] = useState(false);
   const selectRef = useRef<SelectInstance<SelectOption, false>>(null);
   const [keyEditing, setKeyEditing] = useState(false);
   const [activating, setActivating] = useState(false);
@@ -84,6 +99,10 @@ export const OpenRouterTranscriptionCard: React.FC<
     settings?.post_process_api_keys?.[OPENROUTER_PROVIDER_ID] ?? "";
   const hasKey = apiKey.trim().length > 0;
   const isActive = settings?.transcription_provider === "openrouter";
+  const fallbackModel = settings?.openrouter_transcription_fallback_model ?? "";
+  const fallbackAfterMs =
+    settings?.openrouter_transcription_fallback_after_ms ??
+    DEFAULT_FALLBACK_AFTER_MS;
 
   // The picker shows the pending choice while one exists, otherwise whatever is
   // saved — including a model that discovery no longer lists (it stays usable).
@@ -122,6 +141,25 @@ export const OpenRouterTranscriptionCard: React.FC<
     () => catalog.map((id) => ({ value: id, label: id })),
     [catalog],
   );
+
+  // The model transcribing now cannot also be its own fallback.
+  const fallbackOptions = useMemo<SelectOption[]>(
+    () => options.filter((option) => option.value !== selectedModel),
+    [options, selectedModel],
+  );
+
+  const delayOptions = useMemo<SelectOption[]>(() => {
+    const seconds = FALLBACK_DELAY_SECONDS.includes(fallbackAfterMs / 1000)
+      ? FALLBACK_DELAY_SECONDS
+      : // A hand-edited value outside the presets stays visible and selected.
+        [...FALLBACK_DELAY_SECONDS, fallbackAfterMs / 1000].sort(
+          (a, b) => a - b,
+        );
+    return seconds.map((count) => ({
+      value: String(count * 1000),
+      label: t("settings.models.openrouter.fallback.seconds", { count }),
+    }));
+  }, [fallbackAfterMs, t]);
 
   // A saved selection the last successful catalog does not contain is shown as
   // selected-but-missing instead of being replaced. An empty catalog counts:
@@ -170,12 +208,29 @@ export const OpenRouterTranscriptionCard: React.FC<
     }
   };
 
+  const handleFallbackChange = (value: string | null) => {
+    void updateSetting("openrouter_transcription_fallback_model", value ?? "");
+  };
+
+  const handleDelayChange = (value: string | null) => {
+    if (!value) return;
+    void updateSetting(
+      "openrouter_transcription_fallback_after_ms",
+      Number(value),
+    );
+  };
+
   const handleKeyBlur = async (value: string) => {
     setKeyEditing(false);
     await updatePostProcessApiKey(OPENROUTER_PROVIDER_ID, value);
   };
 
   const keyBusy = isUpdating(`post_process_api_key:${OPENROUTER_PROVIDER_ID}`);
+  const fallbackBusy =
+    isUpdating("openrouter_transcription_fallback_model") ||
+    isUpdating("openrouter_transcription_fallback_after_ms");
+  const hasFallback = fallbackModel.trim().length > 0;
+  const anyMenuOpen = menuOpen || fallbackMenuOpen || delayMenuOpen;
   const canActivate =
     hasKey && selectedModel.trim().length > 0 && !activating && !keyBusy;
   const showKeyField = !hasKey || keyEditing;
@@ -215,7 +270,7 @@ export const OpenRouterTranscriptionCard: React.FC<
     // the card's hover-scale transform makes it a z-auto stacking context, so the
     // Select's own z-index cannot lift the menu past the model list's positioned
     // search bar and language filter on its own.
-    <div className={`space-y-3 ${menuOpen ? "relative z-[60]" : ""}`}>
+    <div className={`space-y-3 ${anyMenuOpen ? "relative z-[60]" : ""}`}>
       {/* Section header follows the local sections: label left, icon action
           right (same button as the models-header rescan control). */}
       <div className="flex items-center justify-between">
@@ -306,6 +361,56 @@ export const OpenRouterTranscriptionCard: React.FC<
               {t("settings.models.openrouter.noModels")}
             </p>
           )}
+
+        {/* Fallback: a second model raced against this one when it fails or
+            stalls. Needs the shared key, so it appears once a key exists. */}
+        {hasKey && (
+          <div className="flex flex-col gap-1" onClick={stopClick}>
+            <div className="flex items-end gap-2">
+              <div className="flex flex-col gap-1 flex-1 min-w-0">
+                <label className="text-xs font-medium text-text/60">
+                  {t("settings.models.openrouter.fallback.label")}
+                </label>
+                <Select
+                  value={fallbackModel || null}
+                  options={fallbackOptions}
+                  onChange={handleFallbackChange}
+                  placeholder={t(
+                    "settings.models.openrouter.fallback.placeholder",
+                  )}
+                  isClearable
+                  isLoading={catalogLoading}
+                  disabled={fallbackBusy || activating}
+                  size="sm"
+                  onMenuOpen={() => setFallbackMenuOpen(true)}
+                  onMenuClose={() => setFallbackMenuOpen(false)}
+                />
+              </div>
+              <div className="flex flex-col gap-1 w-28 shrink-0">
+                <label className="text-xs font-medium text-text/60">
+                  {t("settings.models.openrouter.fallback.afterLabel")}
+                </label>
+                <Select
+                  value={String(fallbackAfterMs)}
+                  options={delayOptions}
+                  onChange={handleDelayChange}
+                  isClearable={false}
+                  disabled={!hasFallback || fallbackBusy || activating}
+                  size="sm"
+                  onMenuOpen={() => setDelayMenuOpen(true)}
+                  onMenuClose={() => setDelayMenuOpen(false)}
+                />
+              </div>
+            </div>
+            <p className="text-xs text-text/40">
+              {hasFallback
+                ? t("settings.models.openrouter.fallback.hint", {
+                    count: fallbackAfterMs / 1000,
+                  })
+                : t("settings.models.openrouter.fallback.offHint")}
+            </p>
+          </div>
+        )}
 
         {showKeyField && (
           <div className="flex flex-col gap-1" onClick={stopClick}>
