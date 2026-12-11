@@ -28,8 +28,17 @@ upstream so merges stay boring.
   no-double-billing guarantee; a manual History retry may resend processed audio.
 - **Dispatch** (`actions.rs::transcribe_audio`): one async entry point shared by
   dictation, history retry and the headless CLI. The cloud branch never loads the
-  local engine; cleanup (custom words, fillers, normalization, Chinese variant
-  conversion) runs on cloud output exactly as it does locally.
+  local engine; cleanup (custom words, fillers, spoken punctuation, normalization,
+  Chinese variant conversion) runs on cloud output exactly as it does locally.
+- **Spoken punctuation** (`audio_toolkit/text.rs::apply_spoken_punctuation`, called
+  from `post_process_transcription_text` right after filler removal): "exclamation
+  mark/point", "question mark", "comma" and "full stop" become `! ? , .`, absorbing
+  the space and any stray punctuation the model put around the spoken name. It is
+  always on, with no setting, and runs before LLM post-processing, so it applies to
+  both hotkeys and every STT backend. "Period", "colon" and "dash" are left out
+  because they are everyday words. Upstream rejected built-in replacements for V1
+  (cjpais/Handy#455, #2210) and merged a stdin/stdout hook instead (#930), which is
+  not documented for Windows.
 - **Switching safety**: an operation gate on `TranscriptionManager` serializes
   record → transcribe → output against provider/model changes and history retries.
   A separate short settings lock serializes shared API-key saves with cloud

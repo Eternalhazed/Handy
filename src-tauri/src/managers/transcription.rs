@@ -1,6 +1,6 @@
 use crate::audio_toolkit::{
-    apply_custom_words, detect_output_language, normalize_transcription_output,
-    remove_filler_words, OutputLanguageEvidence,
+    apply_custom_words, apply_spoken_punctuation, detect_output_language,
+    normalize_transcription_output, remove_filler_words, OutputLanguageEvidence,
 };
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::{EngineType, ModelManager};
@@ -1837,7 +1837,11 @@ pub(crate) fn post_process_transcription_text(
             settings.filler_word_removal_enabled,
         );
 
-        normalize_transcription_output(&without_fillers)
+        // After filler removal, so a filler between a word and its spoken mark
+        // ("great uh, exclamation mark") cannot strand the symbol.
+        let punctuated = apply_spoken_punctuation(&without_fillers);
+
+        normalize_transcription_output(&punctuated)
     })
 }
 
@@ -2269,6 +2273,21 @@ mod tests {
             OutputLanguageEvidence::UserSelected("pt".to_string())
         );
         assert_eq!(result, "eu vi um carro");
+    }
+
+    #[test]
+    fn spoken_punctuation_is_converted_after_filler_removal() {
+        // Fillers go first: converting first would leave "great uh!", and
+        // removing "uh" from that strands the symbol as "great !".
+        let result = post_process_transcription_text(
+            "that's great uh, exclamation mark".to_string(),
+            &AppSettings::default(),
+            false,
+            &OutputLanguageEvidence::UserSelected("en".to_string()),
+            &languages(&["en"]),
+        );
+
+        assert_eq!(result, "that's great!");
     }
 
     #[test]

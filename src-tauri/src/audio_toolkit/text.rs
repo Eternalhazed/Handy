@@ -1,6 +1,6 @@
 use natural::phonetics::soundex;
 use once_cell::sync::Lazy;
-use regex::Regex;
+use regex::{Captures, Regex};
 use strsim::levenshtein;
 
 /// Builds an n-gram string by cleaning and concatenating words
@@ -417,6 +417,51 @@ pub fn remove_filler_words(
     filtered
 }
 
+/// Spoken punctuation names and the symbol each one becomes. Kept to names
+/// that are rarely meant literally: "period", "colon" and "dash" are everyday
+/// words, so they stay as spoken.
+const SPOKEN_PUNCTUATION: &[(&str, &str)] = &[
+    (r"exclamation[\s-]+(?:mark|point)", "!"),
+    (r"question[\s-]+mark", "?"),
+    (r"comma", ","),
+    (r"full[\s-]+stop", "."),
+];
+
+/// One alternation over [`SPOKEN_PUNCTUATION`], one capture group per entry.
+/// Each match also takes the whitespace and stray punctuation the model wrote
+/// around the spoken name, so "great, exclamation mark." is a single match.
+static SPOKEN_PUNCTUATION_PATTERN: Lazy<Regex> = Lazy::new(|| {
+    let names: Vec<String> = SPOKEN_PUNCTUATION
+        .iter()
+        .map(|(spoken, _)| format!("({})", spoken))
+        .collect();
+    Regex::new(&format!(
+        r"(?i)[\s,.;:]*\b(?:{})\b[,.;:!?]?(?P<joined>-)?",
+        names.join("|")
+    ))
+    .unwrap()
+});
+
+/// Replaces spoken punctuation names ("exclamation mark") with their symbols.
+///
+/// A single pass, so consecutive names ("question mark exclamation mark") cannot
+/// swallow each other's symbol. A name hyphenated onto a word
+/// ("comma-separated") is part of that word and is left alone.
+pub fn apply_spoken_punctuation(text: &str) -> String {
+    SPOKEN_PUNCTUATION_PATTERN
+        .replace_all(text, |caps: &Captures| {
+            if caps.name("joined").is_some() {
+                return caps[0].to_string();
+            }
+            SPOKEN_PUNCTUATION
+                .iter()
+                .enumerate()
+                .find_map(|(i, (_, symbol))| caps.get(i + 1).map(|_| (*symbol).to_string()))
+                .unwrap_or_else(|| caps[0].to_string())
+        })
+        .into_owned()
+}
+
 /// Applies non-filler transcription cleanup.
 ///
 /// Kept separate from [`remove_filler_words`] so disabling filler deletion
@@ -824,5 +869,60 @@ mod tests {
         let custom_words = vec!["你号".to_string()];
         let result = apply_custom_words(text, &custom_words, 1.0);
         assert_eq!(result, text);
+    }
+
+    #[test]
+    fn test_spoken_punctuation_replaces_exclamation_mark() {
+        let result = apply_spoken_punctuation("that's great exclamation mark");
+        assert_eq!(result, "that's great!");
+    }
+
+    #[test]
+    fn test_spoken_punctuation_accepts_exclamation_point_in_any_case() {
+        let result = apply_spoken_punctuation("Wow Exclamation Point");
+        assert_eq!(result, "Wow!");
+    }
+
+    #[test]
+    fn test_spoken_punctuation_absorbs_model_added_punctuation() {
+        // Hosted models punctuate the spoken name as if it were a word.
+        let result = apply_spoken_punctuation("That's great, exclamation mark. And then");
+        assert_eq!(result, "That's great! And then");
+    }
+
+    #[test]
+    fn test_spoken_punctuation_question_mark_does_not_double() {
+        let result = apply_spoken_punctuation("Is it done question mark?");
+        assert_eq!(result, "Is it done?");
+    }
+
+    #[test]
+    fn test_spoken_punctuation_comma_keeps_following_space() {
+        let result = apply_spoken_punctuation("Hello comma world");
+        assert_eq!(result, "Hello, world");
+    }
+
+    #[test]
+    fn test_spoken_punctuation_full_stop() {
+        let result = apply_spoken_punctuation("I'm done full stop");
+        assert_eq!(result, "I'm done.");
+    }
+
+    #[test]
+    fn test_spoken_punctuation_consecutive_marks_both_survive() {
+        let result = apply_spoken_punctuation("really question mark exclamation mark");
+        assert_eq!(result, "really?!");
+    }
+
+    #[test]
+    fn test_spoken_punctuation_ignores_longer_and_hyphenated_words() {
+        let text = "two commas in comma-separated values";
+        assert_eq!(apply_spoken_punctuation(text), text);
+    }
+
+    #[test]
+    fn test_spoken_punctuation_leaves_written_punctuation_alone() {
+        let text = "Hello, world. Is it done?";
+        assert_eq!(apply_spoken_punctuation(text), text);
     }
 }
