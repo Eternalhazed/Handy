@@ -194,6 +194,24 @@ const settingUpdaters: {
     commands.changeTranscribeGpuDevice(value as string | null),
   extra_recording_buffer_ms: (value) =>
     commands.changeExtraRecordingBufferSetting(value as number),
+  openrouter_transcription_fallback_model: async (value) => {
+    const result = await commands.changeOpenrouterFallbackModelSetting(
+      value as string,
+    );
+    if (result.status === "error") {
+      toast.error(result.error);
+      throw new Error(result.error);
+    }
+  },
+  openrouter_transcription_fallback_after_ms: async (value) => {
+    const result = await commands.changeOpenrouterFallbackAfterMsSetting(
+      value as number,
+    );
+    if (result.status === "error") {
+      toast.error(result.error);
+      throw new Error(result.error);
+    }
+  },
 };
 
 export const useSettingsStore = create<SettingsStore>()(

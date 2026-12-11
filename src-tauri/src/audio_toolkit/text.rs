@@ -1,6 +1,6 @@
 use natural::phonetics::soundex;
 use once_cell::sync::Lazy;
-use regex::Regex;
+use regex::{Captures, Regex};
 use strsim::levenshtein;
 
 /// Builds an n-gram string by cleaning and concatenating words
@@ -313,7 +313,7 @@ fn gated_filler_words_for_language(lang: &str) -> &'static [&'static str] {
     let base_lang = lang.split(&['-', '_'][..]).next().unwrap_or(lang);
 
     match base_lang {
-        "en" => &["um", "ah", "eh", "ha"],
+        "en" => &["um", "ah", "eh"],
         "de" => &["äh", "ähm"],
         "fr" => &["euh"],
         _ => &[],
@@ -359,6 +359,49 @@ fn collapse_stutters(text: &str) -> String {
     }
 
     result.join(" ")
+}
+
+/// Whether a word appended to `kept` would open a sentence: nothing but
+/// whitespace so far, or the last visible character ends a sentence.
+fn opens_sentence(kept: &str) -> bool {
+    kept.trim_end()
+        .chars()
+        .next_back()
+        .is_none_or(|c| matches!(c, '.' | '!' | '?' | '…'))
+}
+
+/// Appends `segment` to `kept`. While `capital_owed` is set, the first
+/// alphanumeric character of `segment` is uppercased and the debt is settled.
+fn push_restoring_capital(kept: &mut String, segment: &str, capital_owed: &mut bool) {
+    if *capital_owed {
+        if let Some((index, first)) = segment.char_indices().find(|(_, c)| c.is_alphanumeric()) {
+            *capital_owed = false;
+            kept.push_str(&segment[..index]);
+            kept.extend(first.to_uppercase());
+            kept.push_str(&segment[index + first.len_utf8()..]);
+            return;
+        }
+    }
+    kept.push_str(segment);
+}
+
+/// Deletes every match of one filler pattern. A capitalized filler that opened
+/// a sentence hands its capital to the word that takes its place, so
+/// "Um, so I think" becomes "So I think" rather than "so I think".
+fn remove_filler_matches(text: &str, pattern: &Regex) -> String {
+    let mut kept = String::with_capacity(text.len());
+    let mut resume = 0;
+    let mut capital_owed = false;
+
+    for filler in pattern.find_iter(text) {
+        push_restoring_capital(&mut kept, &text[resume..filler.start()], &mut capital_owed);
+        let capitalized = filler.as_str().starts_with(char::is_uppercase);
+        capital_owed |= capitalized && opens_sentence(&kept);
+        resume = filler.end();
+    }
+    push_restoring_capital(&mut kept, &text[resume..], &mut capital_owed);
+
+    kept
 }
 
 /// Removes filler words from transcription output when enabled.
@@ -411,10 +454,55 @@ pub fn remove_filler_words(
     // Remove filler words
     let mut filtered = text.to_string();
     for pattern in &patterns {
-        filtered = pattern.replace_all(&filtered, "").to_string();
+        filtered = remove_filler_matches(&filtered, pattern);
     }
 
     filtered
+}
+
+/// Spoken punctuation names and the symbol each one becomes. Kept to names
+/// that are rarely meant literally: "period", "colon" and "dash" are everyday
+/// words, so they stay as spoken.
+const SPOKEN_PUNCTUATION: &[(&str, &str)] = &[
+    (r"exclamation[\s-]+(?:mark|point)", "!"),
+    (r"question[\s-]+mark", "?"),
+    (r"comma", ","),
+    (r"full[\s-]+stop", "."),
+];
+
+/// One alternation over [`SPOKEN_PUNCTUATION`], one capture group per entry.
+/// Each match also takes the whitespace and stray punctuation the model wrote
+/// around the spoken name, so "great, exclamation mark." is a single match.
+static SPOKEN_PUNCTUATION_PATTERN: Lazy<Regex> = Lazy::new(|| {
+    let names: Vec<String> = SPOKEN_PUNCTUATION
+        .iter()
+        .map(|(spoken, _)| format!("({})", spoken))
+        .collect();
+    Regex::new(&format!(
+        r"(?i)[\s,.;:]*\b(?:{})\b[,.;:!?]?(?P<joined>-)?",
+        names.join("|")
+    ))
+    .unwrap()
+});
+
+/// Replaces spoken punctuation names ("exclamation mark") with their symbols.
+///
+/// A single pass, so consecutive names ("question mark exclamation mark") cannot
+/// swallow each other's symbol. A name hyphenated onto a word
+/// ("comma-separated") is part of that word and is left alone.
+pub fn apply_spoken_punctuation(text: &str) -> String {
+    SPOKEN_PUNCTUATION_PATTERN
+        .replace_all(text, |caps: &Captures| {
+            if caps.name("joined").is_some() {
+                return caps[0].to_string();
+            }
+            SPOKEN_PUNCTUATION
+                .iter()
+                .enumerate()
+                .find_map(|(i, (_, symbol))| caps.get(i + 1).map(|_| (*symbol).to_string()))
+                .unwrap_or_else(|| caps[0].to_string())
+        })
+        .into_owned()
 }
 
 /// Applies non-filler transcription cleanup.
@@ -506,7 +594,7 @@ mod tests {
     fn test_filter_filler_words_case_insensitive() {
         let text = "UHM this is UH a test";
         let result = filter_transcription_output(text, "en", &None);
-        assert_eq!(result, "this is a test");
+        assert_eq!(result, "This is a test");
     }
 
     #[test]
@@ -534,7 +622,20 @@ mod tests {
     fn test_filter_combined() {
         let text = "  Uhm, so I was, uh, thinking about this  ";
         let result = filter_transcription_output(text, "en", &None);
-        assert_eq!(result, "so I was, thinking about this");
+        assert_eq!(result, "So I was, thinking about this");
+    }
+
+    #[test]
+    fn test_filter_leading_filler_keeps_sentence_capital() {
+        let result = filter_transcription_output("Um, so I think we should ship it.", "en", &None);
+        assert_eq!(result, "So I think we should ship it.");
+
+        let result = filter_transcription_output("That works. Um, let me check.", "en", &None);
+        assert_eq!(result, "That works. Let me check.");
+
+        // Mid-sentence there is no capital to hand over.
+        let result = filter_transcription_output("He said, Um, not today.", "en", &None);
+        assert_eq!(result, "He said, not today.");
     }
 
     #[test]
@@ -824,5 +925,60 @@ mod tests {
         let custom_words = vec!["你号".to_string()];
         let result = apply_custom_words(text, &custom_words, 1.0);
         assert_eq!(result, text);
+    }
+
+    #[test]
+    fn test_spoken_punctuation_replaces_exclamation_mark() {
+        let result = apply_spoken_punctuation("that's great exclamation mark");
+        assert_eq!(result, "that's great!");
+    }
+
+    #[test]
+    fn test_spoken_punctuation_accepts_exclamation_point_in_any_case() {
+        let result = apply_spoken_punctuation("Wow Exclamation Point");
+        assert_eq!(result, "Wow!");
+    }
+
+    #[test]
+    fn test_spoken_punctuation_absorbs_model_added_punctuation() {
+        // Hosted models punctuate the spoken name as if it were a word.
+        let result = apply_spoken_punctuation("That's great, exclamation mark. And then");
+        assert_eq!(result, "That's great! And then");
+    }
+
+    #[test]
+    fn test_spoken_punctuation_question_mark_does_not_double() {
+        let result = apply_spoken_punctuation("Is it done question mark?");
+        assert_eq!(result, "Is it done?");
+    }
+
+    #[test]
+    fn test_spoken_punctuation_comma_keeps_following_space() {
+        let result = apply_spoken_punctuation("Hello comma world");
+        assert_eq!(result, "Hello, world");
+    }
+
+    #[test]
+    fn test_spoken_punctuation_full_stop() {
+        let result = apply_spoken_punctuation("I'm done full stop");
+        assert_eq!(result, "I'm done.");
+    }
+
+    #[test]
+    fn test_spoken_punctuation_consecutive_marks_both_survive() {
+        let result = apply_spoken_punctuation("really question mark exclamation mark");
+        assert_eq!(result, "really?!");
+    }
+
+    #[test]
+    fn test_spoken_punctuation_ignores_longer_and_hyphenated_words() {
+        let text = "two commas in comma-separated values";
+        assert_eq!(apply_spoken_punctuation(text), text);
+    }
+
+    #[test]
+    fn test_spoken_punctuation_leaves_written_punctuation_alone() {
+        let text = "Hello, world. Is it done?";
+        assert_eq!(apply_spoken_punctuation(text), text);
     }
 }

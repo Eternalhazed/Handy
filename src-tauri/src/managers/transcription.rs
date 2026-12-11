@@ -1,6 +1,6 @@
 use crate::audio_toolkit::{
-    apply_custom_words, detect_output_language, normalize_transcription_output,
-    remove_filler_words, OutputLanguageEvidence,
+    apply_custom_words, apply_spoken_punctuation, detect_output_language,
+    normalize_transcription_output, remove_filler_words, OutputLanguageEvidence,
 };
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::{EngineType, ModelManager};
@@ -277,6 +277,15 @@ pub struct TranscriptionManager {
     /// `is_model_loaded()` consults this so the model still reports "loaded"
     /// while the worker holds it.
     active_engine_lease: Arc<AtomicU64>,
+    /// Serializes whole transcription operations (record → transcribe → output)
+    /// against each other and against transcription-backend changes.
+    ///
+    /// `transcribe()` takes the engine *out* of its mutex while it runs and puts
+    /// it back afterwards, so unloading or switching provider mid-run could
+    /// resurrect a stale local engine — or start a second upload. Callers
+    /// try-acquire this gate and hold the guard until their operation is fully
+    /// done (including the blocking native call and the output handling).
+    operation_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl TranscriptionManager {
@@ -297,6 +306,7 @@ impl TranscriptionManager {
             next_stream_worker_id: Arc::new(AtomicU64::new(1)),
             active_stream_worker: Arc::new(AtomicU64::new(0)),
             active_engine_lease: Arc::new(AtomicU64::new(0)),
+            operation_gate: Arc::new(tokio::sync::Mutex::new(())),
         };
 
         // Start the idle watcher
@@ -408,6 +418,23 @@ impl TranscriptionManager {
             is_loading: self.is_loading.clone(),
             loading_condvar: self.loading_condvar.clone(),
         })
+    }
+
+    /// Try to claim the whole-operation gate without waiting.
+    ///
+    /// Returns `None` while another record/transcribe/output operation is in
+    /// flight, so callers reject the request instead of interleaving with it.
+    /// The returned guard releases the gate when dropped, on every exit path.
+    pub fn try_acquire_operation(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Arc::clone(&self.operation_gate).try_lock_owned().ok()
+    }
+
+    /// Retained when a caller must hold the gate across a blocking native call:
+    /// the async caller keeps the guard alive while it awaits the blocking work,
+    /// so the gate stays held until that work finishes, not just until the
+    /// wrapper returns.
+    pub fn operation_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.operation_gate)
     }
 
     pub fn unload_model(&self) -> Result<()> {
@@ -1676,7 +1703,7 @@ fn effective_language_for_model(
 /// Resolve how confidently Handy knows the language of the text produced by a
 /// transcription run. The UI language is deliberately not part of this
 /// decision.
-fn resolve_output_language_evidence(
+pub(crate) fn resolve_output_language_evidence(
     settings: &AppSettings,
     applied_language_hint: Option<&str>,
     supported_languages: &[String],
@@ -1766,7 +1793,7 @@ fn transcribe_cpp_run_plan(
     }
 }
 
-fn post_process_transcription_text(
+pub(crate) fn post_process_transcription_text(
     raw: String,
     settings: &AppSettings,
     custom_words_already_prompted: bool,
@@ -1810,7 +1837,11 @@ fn post_process_transcription_text(
             settings.filler_word_removal_enabled,
         );
 
-        normalize_transcription_output(&without_fillers)
+        // After filler removal, so a filler between a word and its spoken mark
+        // ("great uh, exclamation mark") cannot strand the symbol.
+        let punctuated = apply_spoken_punctuation(&without_fillers);
+
+        normalize_transcription_output(&punctuated)
     })
 }
 
@@ -1891,19 +1922,29 @@ pub fn init_transcribe_backend() {
                      disabling transcribe.cpp GPU acceleration and using CPU"
                 );
             }
-            let devices = transcribe_compute_devices();
-            info!(
-                "transcribe-cpp initialized with {} compute device(s): [{}]",
-                devices.len(),
-                devices
-                    .iter()
-                    .map(|d| format!("{} ({})", d.name, d.kind))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
         }
         Err(e) => warn!("Failed to initialize transcribe-cpp backends: {}", e),
     }
+}
+
+/// Log the compute devices [`init_transcribe_backend`] registered.
+///
+/// Listing devices is what first opens the GPU. On macOS that loads ggml's
+/// Metal library, which is compiled from source whenever the system's shader
+/// cache does not hold it yet (the first launch after an install or update),
+/// so the app calls this from a background thread instead of its startup
+/// path. A model load that comes first waits on the same one-time compile.
+pub fn report_compute_devices() {
+    let devices = transcribe_compute_devices();
+    info!(
+        "transcribe-cpp initialized with {} compute device(s): [{}]",
+        devices.len(),
+        devices
+            .iter()
+            .map(|d| format!("{} ({})", d.name, d.kind))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 }
 
 /// Human-readable list of the transcribe-cpp compute devices registered at
@@ -2242,6 +2283,21 @@ mod tests {
             OutputLanguageEvidence::UserSelected("pt".to_string())
         );
         assert_eq!(result, "eu vi um carro");
+    }
+
+    #[test]
+    fn spoken_punctuation_is_converted_after_filler_removal() {
+        // Fillers go first: converting first would leave "great uh!", and
+        // removing "uh" from that strands the symbol as "great !".
+        let result = post_process_transcription_text(
+            "that's great uh, exclamation mark".to_string(),
+            &AppSettings::default(),
+            false,
+            &OutputLanguageEvidence::UserSelected("en".to_string()),
+            &languages(&["en"]),
+        );
+
+        assert_eq!(result, "that's great!");
     }
 
     #[test]
