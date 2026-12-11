@@ -31,6 +31,11 @@ use tauri::{AppHandle, Emitter};
 
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+/// Deadline for the whole post-processing step, retries included. The HTTP
+/// client only bounds connecting, so an endpoint that accepts the request and
+/// never answers would otherwise hold the dictation until a proxy gives up.
+const POST_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Bumped each time a recording session takes over the tray and overlay. A
 /// paste still finishing for an earlier session compares against it so its
 /// cleanup doesn't hide the new session's overlay or reset its tray icon.
@@ -525,10 +530,22 @@ pub(crate) async fn process_transcription_output(
     }
 
     if post_process {
-        if let Some(processed_text) = post_process_transcription(settings, &final_text)
-            .await
-            .and_then(non_blank_post_processed_text)
+        let processed = match tokio::time::timeout(
+            POST_PROCESS_TIMEOUT,
+            post_process_transcription(settings, &final_text),
+        )
+        .await
         {
+            Ok(processed) => processed,
+            Err(_) => {
+                warn!(
+                    "Post-processing timed out after {:?}; pasting the original transcription",
+                    POST_PROCESS_TIMEOUT
+                );
+                None
+            }
+        };
+        if let Some(processed_text) = processed.and_then(non_blank_post_processed_text) {
             post_processed_text = Some(processed_text.clone());
             final_text = processed_text;
 
